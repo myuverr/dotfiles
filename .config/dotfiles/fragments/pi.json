@@ -1,7 +1,4 @@
 {
-  "codemode": {
-    "mode": "only"
-  },
   "defaultTools": [
     "+codemode"
   ],
@@ -23,7 +20,6 @@
     "npm:@gotgenes/pi-permission-system",
     "npm:pi-subagents"
   ],
-  "showCacheMissNotices": true,
   "subagents": {
     "agentOverrides": {
       "delegate": {

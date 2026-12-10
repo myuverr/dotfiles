@@ -1,5 +1,8 @@
-# Inherit git completion rules for the dotfiles aliases
-complete -c dot --wraps git
+# Inherit Git completion and add dot's managed-file commands.
+complete -c dot --wraps "git --git-dir=\"$HOME/.dotfiles/\" --work-tree=\"$HOME\""
+complete -c dot -n __fish_use_subcommand -a sync -d 'Pull and apply shared settings'
+complete -c dot -n __fish_use_subcommand -a apply -d 'Apply a shared fragment'
+complete -c dot -n __fish_use_subcommand -a export -d 'Export managed keys into a fragment'
 complete -c dotpriv --wraps git
 
 # Force loading of system git completions to define helper functions

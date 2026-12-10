@@ -1,0 +1,7 @@
+{
+  "defaultTools": true,
+  "enableInstallTelemetry": true,
+  "packages": true,
+  "subagents": true,
+  "theme": true
+}

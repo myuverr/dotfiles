@@ -135,7 +135,7 @@ if status is-interactive
     alias tp "trash-put"
     alias ls "eza --icons --time-style=long-iso --git"
     alias tree "eza --icons --tree --level=3 --time-style=long-iso --git"
-    alias dot 'git --git-dir=$HOME/.dotfiles/ --work-tree=$HOME'
+    alias dot '"$HOME/.config/dotfiles/dot"'
     alias dotpriv 'git --git-dir=$HOME/.dotfiles-private/ --work-tree=$HOME'
 
     # Activations

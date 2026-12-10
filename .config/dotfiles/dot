@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Bare Git with opt-in partial dotfile sync. See ~/README.md."""
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+HOME = Path.home()
+MANIFEST = HOME / ".config/dotfiles/managed.toml"
+GIT = ("git", f"--git-dir={HOME}/.dotfiles/", f"--work-tree={HOME}")
+
+
+@dataclass(frozen=True)
+class JsonMerge:
+    name: str
+    target: Path
+    source: Path
+    selector: dict
+
+    def drifted(self):
+        return not self.source.exists() or self.target_differs(self.selector, read_object(self.source))
+
+    def needs_apply(self):
+        fragment = read_object(self.source)
+        if not matches(self.selector, fragment, fragment):
+            raise ValueError(f"{self.name}: selector and fragment disagree; run 'dot export {self.name}'")
+        # mise applies only the keys in the fragment, not every key selected for export.
+        return self.target_differs(fragment_shape(fragment), fragment)
+
+    def target_differs(self, selector, fragment):
+        return not self.target.exists() or not matches(selector, read_object(self.target), fragment)
+
+    def export(self):
+        try:
+            fragment = project(self.selector, read_object(self.target))
+        except KeyError as error:
+            raise ValueError(f"{self.name}: missing or incompatible setting: {error}") from None
+        text = json.dumps(fragment, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+        self.source.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.source.parent) as directory:
+            draft = Path(directory) / self.source.name
+            draft.write_text(text + "\n", encoding="utf-8")
+            mode = self.source.stat().st_mode & 0o777 if self.source.exists() else 0o600
+            draft.chmod(mode)
+            draft.replace(self.source)
+        print(f"Updated {self.source}. Review and stage it when ready.")
+
+
+def invalid_constant(value):
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def read_object(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), parse_constant=invalid_constant)
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from None
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return value
+
+
+def valid_selector(rule):
+    return rule is True or (isinstance(rule, dict) and all(map(valid_selector, rule.values())))
+
+
+def fragment_shape(value):
+    if isinstance(value, dict):
+        return {key: fragment_shape(child) for key, child in value.items()}
+    return True
+
+
+def project(selector, active, prefix=""):
+    if selector is True:
+        return active
+    if not isinstance(active, dict):
+        raise KeyError(prefix.rstrip("."))
+    result = {}
+    for key, value in selector.items():
+        if key not in active:
+            raise KeyError(prefix + key)
+        result[key] = project(value, active[key], prefix + key + ".")
+    return result
+
+
+def matches(selector, active, fragment):
+    try:
+        selected = project(selector, active)
+    except KeyError:
+        return False
+    # JSON equality distinguishes booleans from numbers, unlike Python equality.
+    return json.dumps(selected, sort_keys=True) == json.dumps(fragment, sort_keys=True)
+
+
+def load_entries():
+    with MANIFEST.open("rb") as file:
+        config = tomllib.load(file)
+    if set(config) != {"dotfiles"} or not isinstance(config["dotfiles"], dict):
+        raise ValueError(f"{MANIFEST}: expected only a [dotfiles] table")
+    entries = {}
+    paths = {MANIFEST.resolve(): "the manifest"}
+    for key, options in config["dotfiles"].items():
+        path, _, name = key.rpartition("/")
+        if not name or not path.startswith("~/") or not path.endswith(".json"):
+            raise ValueError(f"{key}: expected a target like ~/path.json/id")
+        if (not isinstance(options, dict) or set(options) != {"source", "merge"}
+                or options["merge"] is not True or not isinstance(options["source"], str)):
+            raise ValueError(f"{key}: expected a JSON merge with source and merge = true")
+        if name in entries:
+            raise ValueError(f"{key}: duplicate managed ID {name}")
+        target = HOME / path[2:]
+        source = MANIFEST.parent / Path(options["source"]).expanduser()
+        selector_file = MANIFEST.parent / "selectors" / f"{name}.json"
+        for role, file in (("target", target), ("fragment", source), ("selector", selector_file)):
+            resolved = file.resolve()
+            if resolved in paths:
+                raise ValueError(f"{name}: {role} path {file} conflicts with {paths[resolved]}")
+            paths[resolved] = f"{name}'s {role}"
+        selector = read_object(selector_file)
+        if not valid_selector(selector):
+            raise ValueError(f"{selector_file}: use true for a whole value or an object to select child keys")
+        entries[name] = JsonMerge(name, target, source, selector)
+    return entries
+
+
+def select(names, *, single=False):
+    entries = load_entries()
+    if not names and (not single or len(entries) == 1):
+        return list(entries.values())
+    if len(names) == 1 and names[0] in entries:
+        return [entries[names[0]]]
+    raise ValueError(f"specify one managed ID: {', '.join(entries) or '(none)'}")
+
+
+def run_mise(action, entries):
+    # Keep project-specific mise configuration out of dotfile operations.
+    with tempfile.TemporaryDirectory(prefix="dot-mise-") as work:
+        env = dict(
+            os.environ,
+            MISE_GLOBAL_CONFIG_FILE=str(MANIFEST),
+            MISE_SYSTEM_CONFIG_FILE=f"{work}/absent.toml",
+            MISE_CEILING_PATHS=work,
+            MISE_NO_HOOKS="1",
+        )
+        targets = [str(entry.target) for entry in entries]
+        subprocess.run(["mise", "-C", work, "dot", action, *targets], env=env, check=True)
+
+
+def apply(entries, *, preview=False):
+    pending = [entry for entry in entries if entry.needs_apply()]
+    if not pending:
+        return
+    existing = [] if preview else [entry for entry in pending if entry.target.exists()]
+    if existing:
+        state = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "dot/backups"
+        state.mkdir(parents=True, exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="apply-", dir=state))
+        for entry in existing:
+            shutil.copy2(entry.target, directory / f"{entry.name}.json")
+        print(f"dot: backup at {directory}", file=sys.stderr)
+    run_mise("diff" if preview else "apply", pending)
+
+
+def snapshot(path):
+    return path.read_bytes() if path.exists() else None
+
+
+def sync():
+    entries = load_entries().values()
+    before = {entry.target: snapshot(entry.target) for entry in entries}
+    if report_drift(entries):
+        raise ValueError("sync stopped before pull; resolve the shared settings differences first")
+    subprocess.run([*GIT, "pull", "--ff-only"], check=True)
+    try:
+        updated = load_entries().values()
+        for entry in updated:
+            if snapshot(entry.target) != before.get(entry.target):
+                raise ValueError(f"{entry.target} appeared or changed during pull")
+        apply(updated)
+    except (ValueError, OSError, subprocess.CalledProcessError, KeyboardInterrupt):
+        print("dot: Git pull succeeded, but settings apply did not complete.", file=sys.stderr)
+        print("dot: Fix the error, then review 'dot diff --managed' and run 'dot apply <ID>'.", file=sys.stderr)
+        raise
+
+
+def report_drift(entries):
+    drifted = [entry for entry in entries if entry.drifted()]
+    if not drifted:
+        return False
+    for entry in drifted:
+        print(f"dot: {entry.name}: shared settings differ.", file=sys.stderr)
+    print("dot: Preview changes to live settings: dot diff --managed", file=sys.stderr)
+    print("dot: Review an export before staging: dot diff -- <fragment>", file=sys.stderr)
+    return True
+
+
+def main(args):
+    match args:
+        case ["sync"]:
+            sync()
+        case ["sync", *_]:
+            raise ValueError("usage: dot sync")
+        case ["apply", *names]:
+            apply(select(names))
+        case ["diff", "--managed", *names]:
+            apply(select(names), preview=True)
+        case ["export", *names]:
+            entry, = select(names, single=True)
+            entry.export()
+        case ["status"]:
+            subprocess.run([*GIT, "status"], check=True)
+            report_drift(load_entries().values())
+        case _:
+            os.execvp("git", [*GIT, *args])
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (ValueError, OSError) as error:
+        sys.exit(f"dot: {error}")

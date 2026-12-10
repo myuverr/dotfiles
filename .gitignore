@@ -9,3 +9,4 @@
 lazy-lock.json
 config.local.fish
 kitty.local.conf
+/.pi/agent/settings.json

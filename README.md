@@ -6,35 +6,28 @@ Personal dotfiles managed with a [bare git repository](https://www.atlassian.com
 
 Make sure these are installed before cloning:
 
-- jq
-- nix
+- git
+- mise
+- python
 
 ## Setup
 
 ```bash
-# Clone
-git clone --bare <repo-url> $HOME/.dotfiles
-
-# Define alias
-alias dot='/usr/bin/git --git-dir=$HOME/.dotfiles/ --work-tree=$HOME'
-
-# Checkout (backup conflicting files first if needed)
-# Stage the filter config first so smudge filters are active for the full checkout
-dot checkout .gitconfig .config/git/filters/
-dot checkout
-
-# Hide untracked files
-dot config --local status.showUntrackedFiles no
-
-# Pull submodules
-dot submodule update --init --depth 1
+git clone --bare '<repo-url>' "$HOME/.dotfiles"
+git -C "$HOME" --git-dir=.dotfiles/ --work-tree=. checkout HEAD -- .gitconfig .config/git/filters/
+git -C "$HOME" --git-dir=.dotfiles/ --work-tree=. checkout HEAD -- .
+alias dot='"$HOME/.config/dotfiles/dot"'
+dot -C "$HOME" submodule update --init
+dot apply
 ```
 
 ## Usage
 
 ```bash
-# Update upstream themes
-dot submodule update --remote --merge --depth 1
+dot sync    # Fast-forward pull and apply; stop on drift
+dot apply   # Apply all with backups; pass an ID for one
+dot export  # Regenerate the fragment from live settings
+dot -C "$HOME" submodule update --remote
 ```
 
 ## License
